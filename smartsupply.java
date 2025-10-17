@@ -5,15 +5,15 @@ import java.awt.*;
 import java.awt.event.*;
 import java.awt.image.BufferedImage;
 import java.security.MessageDigest;
+import java.sql.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.List;
+import java.util.Date;
 
-/**
- * SmartSupplyApp.java — with theme toggle and enhanced login UI.
- */
+
 public class SmartSupplyApp {
-    // In‑memory data stores
+    // In-memory data stores (kept in sync with DB)
     private final Map<String, Product> products = new LinkedHashMap<>();
     private final List<String> ledger = new ArrayList<>();
     private final DefaultListModel<String> customerProductListModel = new DefaultListModel<>();
@@ -43,6 +43,12 @@ public class SmartSupplyApp {
     private final Color DARK_BG = new Color(45, 45, 45);
     private final Color DARK_FG = new Color(230, 230, 230);
 
+    // --- DB config: set these for your environment ---
+    private static final String DB_URL = "jdbc:mysql://localhost:3306/smartsupply?useSSL=false&serverTimezone=UTC";
+    private static final String DB_USER = "root";
+    private static final String DB_PASS = "password";
+    // -------------------------------------------------
+
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {
             try {
@@ -54,7 +60,20 @@ public class SmartSupplyApp {
     }
 
     private void start() {
-        createSampleProducts();
+        // initialize DB (create tables if missing) and load products
+        try {
+            initDatabase();
+            loadProductsFromDB();
+            loadLedgerFromDB();
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            // If DB fails, still continue with in-memory samples
+        }
+
+        if (products.isEmpty()) {
+            createSampleProducts();
+        }
+
         buildUI();
         frame.setSize(980, 700);
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
@@ -74,7 +93,16 @@ public class SmartSupplyApp {
         products.put(p.id, p);
         customerProductListModel.addElement(displayForList(p));
         deliveryProductListModel.addElement(displayForList(p));
-        ledger.add(timestamp() + " - REGISTERED - " + p.id + " by " + p.manufacturer);
+        String ledgerEntry = timestamp() + " - REGISTERED - " + p.id + " by " + p.manufacturer;
+        ledger.add(ledgerEntry);
+
+        // persist to DB
+        try {
+            upsertProductToDB(p);
+            addLedgerEntryToDB(ledgerEntry);
+        } catch (SQLException ex) {
+            ex.printStackTrace();
+        }
     }
 
     private String displayForList(Product p) {
@@ -368,9 +396,17 @@ public class SmartSupplyApp {
             if (pid != null && products.containsKey(pid.trim())) {
                 Product p = products.get(pid.trim());
                 p.flagged = true;
-                p.timeline.add(timestamp() + " - FLAGGED BY CUSTOMER");
+                String t = timestamp() + " - FLAGGED BY CUSTOMER";
+                p.timeline.add(t);
                 ledger.add(timestamp() + " - FLAGGED - " + p.id + " reported by " + currentUserName);
                 rebuildLists();
+                // persist
+                try {
+                    upsertProductToDB(p);
+                    addLedgerEntryToDB(ledger.get(ledger.size() - 1));
+                } catch (SQLException ex) {
+                    ex.printStackTrace();
+                }
                 JOptionPane.showMessageDialog(d, "Product " + pid + " flagged. Support will review.", "Reported", JOptionPane.INFORMATION_MESSAGE);
             } else {
                 JOptionPane.showMessageDialog(d, "Product not found.", "Error", JOptionPane.ERROR_MESSAGE);
@@ -529,6 +565,14 @@ public class SmartSupplyApp {
         double dy = (Math.random() - 0.5) * 0.0015;
         p.lat += dx;
         p.lon += dy;
+
+        // persist change to DB
+        try {
+            upsertProductToDB(p);
+            addLedgerEntryToDB(t);
+        } catch (SQLException ex) {
+            ex.printStackTrace();
+        }
     }
 
     private void showLedgerDialog() {
@@ -689,6 +733,9 @@ public class SmartSupplyApp {
             this.lon = lon;
             timeline.add(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()) + " - CREATED - " + id);
         }
+        Product() {
+            // empty constructor for DB load
+        }
 
         String generateQrString() {
             try {
@@ -702,6 +749,125 @@ public class SmartSupplyApp {
                 return "SS-" + sb.toString().toUpperCase();
             } catch (Exception ex) {
                 return "SS-" + id;
+            }
+        }
+    }
+
+    // -------------------- Database helpers --------------------
+
+    private void initDatabase() throws SQLException, ClassNotFoundException {
+        // load driver (optional for modern drivers, but explicit is safe)
+        Class.forName("com.mysql.cj.jdbc.Driver");
+        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASS);
+             Statement st = c.createStatement()) {
+            String createProducts = "CREATE TABLE IF NOT EXISTS products (" +
+                    "id VARCHAR(64) PRIMARY KEY," +
+                    "name VARCHAR(255)," +
+                    "batchNo VARCHAR(64)," +
+                    "manufacturer VARCHAR(255)," +
+                    "distributor VARCHAR(255)," +
+                    "retailer VARCHAR(255)," +
+                    "status VARCHAR(64)," +
+                    "assignedDelivery VARCHAR(128)," +
+                    "lat DOUBLE," +
+                    "lon DOUBLE," +
+                    "flagged BOOLEAN DEFAULT FALSE," +
+                    "timeline TEXT," +
+                    "last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" +
+                    ")";
+            st.execute(createProducts);
+
+            String createLedger = "CREATE TABLE IF NOT EXISTS ledger (" +
+                    "id BIGINT AUTO_INCREMENT PRIMARY KEY," +
+                    "entry TEXT," +
+                    "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP" +
+                    ")";
+            st.execute(createLedger);
+        }
+    }
+
+    private Connection getConnection() throws SQLException {
+        return DriverManager.getConnection(DB_URL, DB_USER, DB_PASS);
+    }
+
+    private void upsertProductToDB(Product p) throws SQLException {
+        String sql = "INSERT INTO products (id, name, batchNo, manufacturer, distributor, retailer, status, assignedDelivery, lat, lon, flagged, timeline) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+                "ON DUPLICATE KEY UPDATE name=VALUES(name), batchNo=VALUES(batchNo), manufacturer=VALUES(manufacturer), " +
+                "distributor=VALUES(distributor), retailer=VALUES(retailer), status=VALUES(status), assignedDelivery=VALUES(assignedDelivery), " +
+                "lat=VALUES(lat), lon=VALUES(lon), flagged=VALUES(flagged), timeline=VALUES(timeline)";
+        try (Connection c = getConnection();
+             PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, p.id);
+            ps.setString(2, p.name);
+            ps.setString(3, p.batchNo);
+            ps.setString(4, p.manufacturer);
+            ps.setString(5, p.distributor);
+            ps.setString(6, p.retailer);
+            ps.setString(7, p.status);
+            ps.setString(8, p.assignedDelivery);
+            ps.setDouble(9, p.lat);
+            ps.setDouble(10, p.lon);
+            ps.setBoolean(11, p.flagged);
+            ps.setString(12, String.join("\n", p.timeline));
+            ps.executeUpdate();
+        }
+    }
+
+    private void addLedgerEntryToDB(String entry) throws SQLException {
+        String sql = "INSERT INTO ledger (entry) VALUES (?)";
+        try (Connection c = getConnection();
+             PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, entry);
+            ps.executeUpdate();
+        }
+    }
+
+    private void loadProductsFromDB() throws SQLException {
+        String sql = "SELECT id, name, batchNo, manufacturer, distributor, retailer, status, assignedDelivery, lat, lon, flagged, timeline FROM products ORDER BY last_updated ASC";
+        try (Connection c = getConnection();
+             PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                Product p = new Product();
+                p.id = rs.getString("id");
+                p.name = rs.getString("name");
+                p.batchNo = rs.getString("batchNo");
+                p.manufacturer = rs.getString("manufacturer");
+                p.distributor = rs.getString("distributor");
+                p.retailer = rs.getString("retailer");
+                p.status = rs.getString("status");
+                p.assignedDelivery = rs.getString("assignedDelivery");
+                p.lat = rs.getDouble("lat");
+                p.lon = rs.getDouble("lon");
+                p.flagged = rs.getBoolean("flagged");
+                String timelineText = rs.getString("timeline");
+                p.timeline = new ArrayList<>();
+                if (timelineText != null && !timelineText.isEmpty()) {
+                    String[] lines = timelineText.split("\\r?\\n");
+                    for (String l : lines) if (!l.trim().isEmpty()) p.timeline.add(l);
+                }
+                // fallback to ensure at least one timeline entry
+                if (p.timeline.isEmpty()) {
+                    p.timeline.add(timestamp() + " - LOADED FROM DB - " + p.id);
+                }
+                products.put(p.id, p);
+                customerProductListModel.addElement(displayForList(p));
+                deliveryProductListModel.addElement(displayForList(p));
+            }
+        }
+    }
+
+    private void loadLedgerFromDB() throws SQLException {
+        String sql = "SELECT entry FROM ledger ORDER BY created_at ASC";
+        try (Connection c = getConnection();
+             PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                String e = rs.getString("entry");
+                if (e != null) {
+                    ledger.add(e);
+                }
             }
         }
     }
